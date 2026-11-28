@@ -1,0 +1,221 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Redis Cluster 槽续迁操作页</title>
+<style>
+  :root { --bg:#0f172a; --card:#1e293b; --line:#334155; --txt:#e2e8f0;
+          --muted:#94a3b8; --ok:#22c55e; --warn:#f59e0b; --err:#ef4444; --run:#38bdf8; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui,"PingFang SC","Microsoft YaHei",sans-serif;
+         background:var(--bg); color:var(--txt); }
+  header { padding:18px 24px; border-bottom:1px solid var(--line); }
+  header h1 { margin:0; font-size:20px; }
+  header p { margin:6px 0 0; color:var(--muted); font-size:13px; }
+  main { padding:20px 24px; display:grid; gap:16px;
+         grid-template-columns: repeat(auto-fit,minmax(360px,1fr)); }
+  .card { background:var(--card); border:1px solid var(--line);
+          border-radius:10px; padding:16px; }
+  .card h2 { margin:0 0 12px; font-size:15px; color:var(--run); }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th,td { text-align:left; padding:6px 8px; border-bottom:1px solid var(--line); }
+  th { color:var(--muted); font-weight:600; }
+  .badge { display:inline-block; padding:2px 10px; border-radius:999px;
+           font-size:12px; font-weight:600; }
+  .badge.idle { background:#475569; }
+  .badge.running { background:var(--run); color:#082f49; }
+  .badge.paused { background:var(--warn); color:#451a03; }
+  .badge.conflict { background:var(--err); color:#fff; }
+  .badge.completed { background:var(--ok); color:#052e16; }
+  .badge.failed { background:var(--err); color:#fff; }
+  button { background:var(--run); color:#082f49; border:0; border-radius:8px;
+           padding:8px 16px; font-weight:700; cursor:pointer; font-size:13px; }
+  button.secondary { background:#475569; color:#fff; }
+  button.danger { background:var(--err); color:#fff; }
+  button:disabled { opacity:.45; cursor:not-allowed; }
+  input { background:#0f172a; border:1px solid var(--line); color:var(--txt);
+          border-radius:8px; padding:8px; width:100%; font-size:13px; }
+  .row { display:flex; gap:8px; margin-top:8px; flex-wrap:wrap; }
+  pre { background:#0f172a; border:1px solid var(--line); border-radius:8px;
+        padding:10px; font-size:12px; overflow:auto; max-height:260px; margin:0;
+        white-space:pre-wrap; word-break:break-all; }
+  .muted { color:var(--muted); font-size:12px; }
+  .kv { display:grid; grid-template-columns:120px 1fr; gap:4px 10px; font-size:13px; }
+  .conflict { border:1px solid var(--err); border-radius:8px; padding:10px; margin-bottom:10px; }
+  .conflict.resolved { border-color:var(--ok); opacity:.75; }
+  .full { grid-column:1/-1; }
+  #toast { position:fixed; right:20px; bottom:20px; background:var(--card);
+           border:1px solid var(--line); border-radius:8px; padding:10px 14px;
+           font-size:13px; display:none; max-width:360px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Redis Cluster 槽续迁操作页</h1>
+  <p>三主集群 · 从节点实况续迁 · TTL 保留 · 同名键冲突停迁并双留存 · 三方确认交槽</p>
+</header>
+<main>
+  <section class="card">
+    <h2>迁移任务</h2>
+    <div class="kv">
+      <span class="muted">槽编号</span><b id="slot">-</b>
+      <span class="muted">状态</span><span id="status-badge">-</span>
+      <span class="muted">方向</span><span id="direction">-</span>
+      <span class="muted">已迁键数</span><span id="migrated-count">-</span>
+      <span class="muted">冲突数</span><span id="conflict-count">-</span>
+      <span class="muted">错误</span><span id="error" class="muted">-</span>
+    </div>
+    <div class="row">
+      <button id="btn-start">发起续迁 / 继续</button>
+      <button id="btn-pause" class="secondary">暂停（中断）</button>
+      <button id="btn-refresh" class="secondary">刷新</button>
+    </div>
+    <p class="muted" style="margin-top:10px">
+      暂停或直接重启服务都可中断；再次点“发起续迁”会按三个节点的实际键位置与
+      MIGRATING/IMPORTING 标记接着迁，已到目标端的键不会重写。
+    </p>
+  </section>
+
+  <section class="card">
+    <h2>三主节点认定的槽归属</h2>
+    <table>
+      <thead><tr><th>节点</th><th>认定属主</th><th>槽状态</th><th>对端</th><th>连接</th></tr></thead>
+      <tbody id="views"></tbody>
+    </table>
+    <h2 style="margin-top:16px">各节点槽内键数</h2>
+    <table>
+      <thead><tr><th>节点</th><th>COUNTKEYSINSLOT</th></tr></thead>
+      <tbody id="counts"></tbody>
+    </table>
+  </section>
+
+  <section class="card">
+    <h2>槽内键实况（含剩余 TTL）</h2>
+    <div id="keys"></div>
+  </section>
+
+  <section class="card">
+    <h2>业务单键读写（走集群协议，含重定向）</h2>
+    <label class="muted">Key</label>
+    <input id="biz-key" value="demo:biz:hello">
+    <label class="muted" style="display:block;margin-top:8px">Value（留空=读）</label>
+    <input id="biz-val" placeholder="留空执行 GET">
+    <div class="row">
+      <button id="btn-get">读 GET</button>
+      <button id="btn-set" class="secondary">写 SET</button>
+    </div>
+    <pre id="biz-out" style="margin-top:10px"></pre>
+  </section>
+
+  <section class="card full">
+    <h2>同名键冲突（停迁后两端值均保留）</h2>
+    <div id="conflicts"><p class="muted">暂无冲突</p></div>
+  </section>
+
+  <section class="card full">
+    <h2>事件日志</h2>
+    <pre id="events"></pre>
+  </section>
+</main>
+<div id="toast"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+async function api(path, opts) {
+  const r = await fetch(path, opts);
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) { toast((data.detail || r.statusText) + ''); throw new Error(data.detail); }
+  return data;
+}
+function toast(msg) {
+  const t = $('toast'); t.textContent = msg; t.style.display = 'block';
+  clearTimeout(t._h); t._h = setTimeout(() => t.style.display = 'none', 3500);
+}
+function esc(s) { return String(s ?? '').replace(/[&<>"]/g,
+  c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+
+async function refresh() {
+  const s = await api('/api/status');
+  const j = s.job;
+  $('slot').textContent = s.slot;
+  const badge = $('status-badge');
+  badge.innerHTML = `<span class="badge ${j.status}">${j.status}</span>`;
+  $('direction').textContent =
+    (j.source_name || '?') + ' → ' + (j.target_name || '?');
+  $('migrated-count').textContent = j.migrated_keys.length;
+  $('conflict-count').textContent = j.conflicts.length;
+  $('error').textContent = j.error || '-';
+
+  $('views').innerHTML = Object.entries(s.per_node_views).map(([name, v]) =>
+    `<tr><td><b>${esc(name)}</b></td><td>${esc(v.viewed_owner)}</td>
+     <td>${esc(v.slot_state)}</td><td>${esc(v.peer || '-')}</td>
+     <td>${esc(v.link_state)}</td></tr>`).join('');
+  $('counts').innerHTML = Object.entries(s.key_counts_in_slot)
+    .map(([name, c]) => `<tr><td>${esc(name)}</td><td>${c}</td></tr>`).join('');
+  $('events').textContent = (j.events || []).slice().reverse().join('\n') || '（暂无）';
+
+  const running = j.status === 'running';
+  $('btn-start').disabled = running || j.status === 'completed';
+  $('btn-pause').disabled = !running;
+
+  const k = await api('/api/keys');
+  $('keys').innerHTML = Object.entries(k.distribution).map(([name, arr]) => {
+    const rows = arr.length ? arr.map(x =>
+      `<tr><td>${esc(x.key)}</td><td>${x.pttl_ms < 0 ? '永久' : x.pttl_ms + ' ms'}</td></tr>`
+    ).join('') : `<tr><td colspan="2" class="muted">空</td></tr>`;
+    return `<p class="muted" style="margin:8px 0 4px">节点 ${esc(name)}</p>
+      <table><thead><tr><th>键</th><th>剩余 TTL</th></tr></thead><tbody>${rows}</tbody></table>`;
+  }).join('');
+
+  const c = await api('/api/conflicts');
+  $('conflicts').innerHTML = c.conflicts.length ? c.conflicts.map((cf, i) => `
+    <div class="conflict ${cf.status}">
+      <b>#${i} ${esc(cf.key)}</b>
+      <span class="badge ${cf.status === 'open' ? 'conflict' : 'completed'}">${esc(cf.status)}</span>
+      <div class="kv" style="margin-top:8px">
+        <span class="muted">源端 ${esc(cf.source_node)}</span>
+        <pre>${esc(JSON.stringify(cf.source, null, 2))}</pre>
+        <span class="muted">目标端 ${esc(cf.target_node)}</span>
+        <pre>${esc(JSON.stringify(cf.target, null, 2))}</pre>
+      </div>
+      ${cf.status === 'open' ? `
+      <div class="row">
+        <button onclick="resolve(${i},'keep_target')">保留目标端值（删源端）</button>
+        <button class="danger" onclick="resolve(${i},'keep_source')">保留源端值（覆盖目标端）</button>
+      </div>` : `<p class="muted">裁决：${esc(cf.resolution)} @ ${esc(cf.resolved_at)}</p>`}
+    </div>`).join('') : '<p class="muted">暂无冲突</p>';
+}
+
+async function resolve(i, action) {
+  await api(`/api/conflicts/${i}/resolve`, {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({action})});
+  toast('冲突已裁决，可再次发起续迁'); refresh();
+}
+window.resolve = resolve;
+
+$('btn-start').onclick = async () => { await api('/api/migration/start', {method:'POST'}); refresh(); };
+$('btn-pause').onclick = async () => { await api('/api/migration/pause', {method:'POST'}); refresh(); };
+$('btn-refresh').onclick = refresh;
+$('btn-get').onclick = async () => {
+  try {
+    const r = await api('/api/business/io', {method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({key: $('biz-key').value})});
+    $('biz-out').textContent = JSON.stringify(r, null, 2);
+  } catch(e) {}
+};
+$('btn-set').onclick = async () => {
+  try {
+    const r = await api('/api/business/io', {method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body: JSON.stringify({key: $('biz-key').value, value: $('biz-val').value})});
+    $('biz-out').textContent = JSON.stringify(r, null, 2);
+  } catch(e) {}
+};
+refresh();
+setInterval(refresh, 3000);
+</script>
+</body>
+</html>

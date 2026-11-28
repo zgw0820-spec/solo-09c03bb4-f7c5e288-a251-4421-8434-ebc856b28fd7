@@ -1,0 +1,78 @@
+# Redis Cluster 槽续迁操作页 —— 本地一键环境
+# 三主节点（无副本，满足题目“三主集群”要求）+ FastAPI 操作服务
+# 数据落命名卷，容器重启后槽的迁移状态、已搬键均不丢失
+name: redis-slot-migration
+
+networks:
+  cluster-net:
+    driver: bridge
+
+x-redis-common: &redis-common
+  image: redis:7.4-alpine
+  command:
+    - redis-server
+    - --cluster-enabled
+    - "yes"
+    - --cluster-config-file
+    - /data/nodes.conf
+    - --cluster-node-timeout
+    - "5000"
+    - --appendonly
+    - "yes"
+    - --save
+    - "60 1"
+    - --port
+    - "6379"
+  networks:
+    - cluster-net
+  restart: unless-stopped
+
+services:
+  redis-a:
+    <<: *redis-common
+    container_name: redis-a
+    volumes:
+      - redis-a-data:/data
+
+  redis-b:
+    <<: *redis-common
+    container_name: redis-b
+    volumes:
+      - redis-b-data:/data
+
+  redis-c:
+    <<: *redis-common
+    container_name: redis-c
+    volumes:
+      - redis-c-data:/data
+
+  ops:
+    build: .
+    container_name: redis-migrate-ops
+    environment:
+      # 三主节点的集群内地址，格式 名称=主机:端口，逗号分隔
+      REDIS_NODES: "a=redis-a:6379,b=redis-b:6379,c=redis-c:6379"
+      # 预置的“搬了一半”的槽及迁入目标
+      DEMO_SLOT: "4096"
+      DEMO_TARGET: "redis-b"
+      # 每搬一个键后的停顿，便于在页面观察/中断；置 0 即全速
+      MIGRATE_STEP_DELAY: "0.4"
+      # 迁移任务状态文件（挂载到卷，应用重启后可恢复）
+      JOB_STATE_FILE: "/data/migration-job.json"
+    ports:
+      - "8000:8000"
+    volumes:
+      - ops-data:/data
+    networks:
+      - cluster-net
+    depends_on:
+      - redis-a
+      - redis-b
+      - redis-c
+    restart: unless-stopped
+
+volumes:
+  redis-a-data:
+  redis-b-data:
+  redis-c-data:
+  ops-data:

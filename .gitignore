@@ -1,0 +1,14 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# 本地试跑：编译的 redis 源码、运行数据、日志（脚本本身保留）
+local-verify/redis-7.4.2/
+local-verify/redis.tar.gz
+local-verify/cluster-run/
+local-verify/*.log
+
+# 任务状态临时文件
+*.json.tmp
